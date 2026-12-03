@@ -39,7 +39,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.Properties;
-import java.util.ServiceLoader;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.function.Predicate;
@@ -153,8 +152,7 @@ public class ModuleImpl implements Module {
 
 	@Override
 	public boolean provides(Class<? extends ExtensionPoint> extensionClass) {
-		ServiceLoader<? extends ExtensionPoint> serviceLoader = ServiceLoader.load(extensionClass, classloader);
-		return serviceLoader.iterator().hasNext();
+		return !moduleServiceLoader.getClasses(extensionClass).isEmpty();
 	}
 
 	@Override

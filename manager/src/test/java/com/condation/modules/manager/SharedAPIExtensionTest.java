@@ -23,58 +23,61 @@ package com.condation.modules.manager;
  */
 
 import com.condation.modules.api.Context;
+import com.condation.modules.api.ExtensionPoint;
 import com.condation.modules.api.ModuleManager;
 import java.io.IOException;
-import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.List;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
+import java.util.Map;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SharedAPIExtensionTest {
+
+	private static final String EXAMPLE_EXTENSION = "fixtures.example.ExampleExtension";
 
 	@TempDir
 	Path tempDir;
 
 	@Test
 	void skipsExtensionWhenRequiredModuleIsMissing() throws Exception {
-		Path modulesDir = tempDir.resolve("modules");
-		Files.createDirectories(modulesDir);
-		unzip(testZip("module2"), modulesDir);
-
-		try (ModuleManager manager = ModuleManagerImpl.create(modulesDir.toFile(), tempDir.resolve("data").toFile(), new TestContext())) {
+		createExampleProvider(createExampleApi());
+		try (ModuleManager manager = createManager()) {
 			assertTrue(manager.activateModule("module2"));
 
-			Class<?> extensionClass = Class.forName("com.condation.modules.example.api.ExampleExtension", false,
-					((ModuleImpl) manager.module("module2")).classloader);
+			Class<? extends ExtensionPoint> extensionClass =
+					moduleClassLoader(manager, "module2").loadClass(EXAMPLE_EXTENSION).asSubclass(ExtensionPoint.class);
 
-			assertTrue(manager.extensions((Class) extensionClass).isEmpty());
+			assertFalse(manager.module("module2").provides(extensionClass));
+			assertTrue(manager.extensions(extensionClass).isEmpty());
 			assertTrue(manager.deactivateModule("module2"));
 		}
 	}
 
 	@Test
 	void loadsExtensionWithPayloadFromSharedAPIClassLoader() throws Exception {
-		Path modulesDir = tempDir.resolve("modules");
-		Files.createDirectories(modulesDir);
-		unzip(testZip("module1"), modulesDir);
-		unzip(testZip("module2"), modulesDir);
-
-		try (ModuleManager manager = ModuleManagerImpl.create(modulesDir.toFile(), tempDir.resolve("data").toFile(), new TestContext())) {
+		Path api = createExampleApi();
+		createModule("module1", "api.exports=example-api.jar\napi.packages=fixtures.example\n", api);
+		createExampleProvider(api);
+		try (ModuleManager manager = createManager()) {
 			assertTrue(manager.activateModule("module1"));
 			assertTrue(manager.activateModule("module2"));
 
-			ClassLoader module2ClassLoader = ((ModuleImpl) manager.module("module2")).classloader;
-			Class<?> extensionClass = Class.forName("com.condation.modules.example.api.ExampleExtension", false, module2ClassLoader);
-			List<?> extensions = manager.extensions((Class) extensionClass);
+			Class<? extends ExtensionPoint> extensionClass =
+					moduleClassLoader(manager, "module1").loadClass(EXAMPLE_EXTENSION).asSubclass(ExtensionPoint.class);
+			assertSame(extensionClass, moduleClassLoader(manager, "module2").loadClass(EXAMPLE_EXTENSION));
+			assertTrue(manager.module("module2").provides(extensionClass));
+			var extensions = manager.extensions(extensionClass);
 
 			assertEquals(1, extensions.size());
 			Method payloadMethod = extensionClass.getMethod("payload");
@@ -89,77 +92,144 @@ class SharedAPIExtensionTest {
 	}
 
 	@Test
-	void throwsIOExceptionWhenLibsDirMissing() throws Exception {
-		Path modulesDir = tempDir.resolve("modules");
-		Files.createDirectories(modulesDir);
-		// Unzip a real module, then delete its libs dir
-		unzip(testZip("module1"), modulesDir);
-		Path libsDir = modulesDir.resolve("module1").resolve("libs");
-		// Remove all files in libs, then remove the dir itself
-		if (Files.exists(libsDir)) {
-			try (var stream = Files.walk(libsDir)) {
-				stream.sorted(java.util.Comparator.reverseOrder())
-					  .map(Path::toFile)
-					  .forEach(java.io.File::delete);
-			}
-		}
+	void resolvesAnImportedTypeInAnExportedMethodSignature() throws Exception {
+		Path payload = compileJar("payload", false, Map.of(
+				"fixtures.payload.Payload", "package fixtures.payload; public record Payload(String value) {}"));
+		Path contract = compileJar("contract", false, Map.of(
+				"fixtures.contract.Contract", """
+						package fixtures.contract;
+						public interface Contract {
+							fixtures.payload.Payload payload();
+						}
+						"""), tempDir.resolve("payload-classes"));
+		createModule("payload", "api.exports=payload.jar\napi.packages=fixtures.payload\n", payload);
+		createModule("contract", """
+				api.exports=contract.jar
+				api.packages=fixtures
+				api.imports=payload
+				dependencies=payload#1
+				""", contract);
+		createModule("consumer", "api.imports=contract\n");
 
-		try (ModuleManager manager = ModuleManagerImpl.create(
-				modulesDir.toFile(), tempDir.resolve("data").toFile(), new TestContext())) {
-			org.junit.jupiter.api.Assertions.assertThrows(
-				IOException.class,
-				() -> manager.activateModule("module1")
-			);
+		try (ModuleManager manager = createManager()) {
+			manager.configuration().get("payload").setActive(true);
+			manager.configuration().get("contract").setActive(true);
+			manager.configuration().get("consumer").setActive(true);
+			manager.initModules();
+
+			Class<?> payloadClass = moduleClassLoader(manager, "payload").loadClass("fixtures.payload.Payload");
+			ClassLoader consumer = moduleClassLoader(manager, "consumer");
+			Class<?> contractClass = consumer.loadClass("fixtures.contract.Contract");
+			assertSame(payloadClass, contractClass.getMethod("payload").getReturnType());
+			assertThrows(ClassNotFoundException.class, () -> consumer.loadClass("fixtures.payload.Payload"));
+		}
+	}
+
+	@Test
+	void searchesTheNextImportWhenAPackageMatchesButTheClassIsMissing() throws Exception {
+		Path unrelated = compileJar("unrelated", false, Map.of(
+				"fixtures.other.Unrelated", "package fixtures.other; public class Unrelated {}"));
+		Path payload = compileJar("payload", false, Map.of(
+				"fixtures.payload.Payload", "package fixtures.payload; public record Payload(String value) {}"));
+		createModule("unrelated", "api.exports=unrelated.jar\napi.packages=fixtures\n", unrelated);
+		createModule("payload", "api.exports=payload.jar\napi.packages=fixtures.payload\n", payload);
+		createModule("consumer", "api.imports=unrelated,payload\n");
+
+		try (ModuleManager manager = createManager()) {
+			assertTrue(manager.activateModule("unrelated"));
+			assertTrue(manager.activateModule("payload"));
+			assertTrue(manager.activateModule("consumer"));
+
+			Class<?> exported = moduleClassLoader(manager, "payload").loadClass("fixtures.payload.Payload");
+			assertSame(exported, moduleClassLoader(manager, "consumer").loadClass("fixtures.payload.Payload"));
+		}
+	}
+
+	@Test
+	void throwsIOExceptionWhenLibsDirMissing() throws Exception {
+		Path module = createModule("module1", "");
+		Files.delete(module.resolve("libs"));
+
+		try (ModuleManager manager = createManager()) {
+			assertThrows(IOException.class, () -> manager.activateModule("module1"));
 		}
 	}
 
 	@Test
 	void sharedAPILoaderRemovedAfterModuleDeactivation() throws Exception {
-		Path modulesDir = tempDir.resolve("modules");
-		Files.createDirectories(modulesDir);
-		unzip(testZip("module1"), modulesDir);
-		unzip(testZip("module2"), modulesDir);
-
-		ModuleManagerImpl manager = (ModuleManagerImpl) ModuleManagerImpl.create(
-				modulesDir.toFile(), tempDir.resolve("data").toFile(), new TestContext());
-
-		manager.activateModule("module1");
-		manager.activateModule("module2");
-
-		// module1 has api.exports → its SharedAPIClassLoader must be registered
-		assertTrue(manager.sharedAPIRegistry.apiLoaders.containsKey("module1"),
-				"module1 loader should be present before deactivation");
-
-		manager.deactivateModule("module1");
-
-		assertFalse(manager.sharedAPIRegistry.apiLoaders.containsKey("module1"),
-				"module1 loader should be removed after deactivation");
-
-		manager.close();
+		createModule("module1", "api.exports=example-api.jar\napi.packages=fixtures.example\n", createExampleApi());
+		try (ModuleManagerImpl manager = createManager()) {
+			assertTrue(manager.activateModule("module1"));
+			assertTrue(manager.sharedAPIRegistry.apiLoaders.containsKey("module1"));
+			assertTrue(manager.deactivateModule("module1"));
+			assertFalse(manager.sharedAPIRegistry.apiLoaders.containsKey("module1"));
+			assertNull(manager.module("module1"));
+		}
 	}
 
-	private Path testZip(final String moduleId) {
-		Path baseDir = Path.of(System.getProperty("user.dir"));
-		Path repositoryRoot = baseDir.getFileName().toString().equals("manager") ? baseDir.getParent() : baseDir;
-		return repositoryRoot.resolve("tests").resolve(moduleId).resolve("target").resolve(moduleId + "-bin.zip");
+	private Path createExampleApi() throws Exception {
+		return compileJar("example-api", false, Map.of(
+				EXAMPLE_EXTENSION, """
+						package fixtures.example;
+						public interface ExampleExtension
+								extends com.condation.modules.api.ExtensionPoint<com.condation.modules.api.Context> {
+							ExamplePayload payload();
+						}
+						""",
+				"fixtures.example.ExamplePayload",
+				"package fixtures.example; public record ExamplePayload(String value) {}"));
 	}
 
-	private void unzip(final Path zip, final Path targetDir) throws IOException {
-		try (InputStream input = Files.newInputStream(zip); ZipInputStream zipInput = new ZipInputStream(input)) {
-			ZipEntry entry;
-			while ((entry = zipInput.getNextEntry()) != null) {
-				Path target = targetDir.resolve(entry.getName()).normalize();
-				if (!target.startsWith(targetDir)) {
-					throw new IOException("Invalid zip entry " + entry.getName());
+	private void createExampleProvider(Path api) throws Exception {
+		Path provider = compileJar("provider", true, Map.of("fixtures.provider.Provider", """
+				package fixtures.provider;
+				import com.condation.modules.api.BaseExtension;
+				import com.condation.modules.api.Context;
+				import com.condation.modules.api.annotation.Extension;
+				import fixtures.example.ExampleExtension;
+				import fixtures.example.ExamplePayload;
+
+				@Extension(value = ExampleExtension.class, requires = "module1")
+				public class Provider extends BaseExtension<Context> implements ExampleExtension {
+					public void init() {}
+					public ExamplePayload payload() { return new ExamplePayload("module2"); }
 				}
-				if (entry.isDirectory()) {
-					Files.createDirectories(target);
-				} else {
-					Files.createDirectories(target.getParent());
-					Files.copy(zipInput, target);
-				}
+				"""), tempDir.resolve("example-api-classes"));
+		createModule("module2", "api.imports=module1\n", provider, api);
+	}
+
+	private Path compileJar(String name, boolean processExtensions, Map<String, String> sources, Path... dependencies)
+			throws Exception {
+		Path classes = tempDir.resolve(name + "-classes");
+		TestCompilation.compile(classes, processExtensions, sources, dependencies);
+		Path jar = tempDir.resolve(name + ".jar");
+		try (var files = Files.walk(classes); var output = new JarOutputStream(Files.newOutputStream(jar))) {
+			for (Path file : files.filter(Files::isRegularFile).toList()) {
+				output.putNextEntry(new JarEntry(classes.relativize(file).toString().replace('\\', '/')));
+				Files.copy(file, output);
+				output.closeEntry();
 			}
 		}
+		return jar;
+	}
+
+	private Path createModule(String id, String properties, Path... jars) throws IOException {
+		Path directory = tempDir.resolve("modules").resolve(id);
+		Path libs = Files.createDirectories(directory.resolve("libs"));
+		Files.writeString(directory.resolve("module.properties"), "id=" + id + "\nversion=1\n" + properties);
+		for (Path jar : jars) {
+			Files.copy(jar, libs.resolve(jar.getFileName()));
+		}
+		return directory;
+	}
+
+	private ModuleManagerImpl createManager() {
+		return (ModuleManagerImpl) ModuleManagerImpl.create(
+				tempDir.resolve("modules").toFile(), tempDir.resolve("data").toFile(), new TestContext());
+	}
+
+	private ClassLoader moduleClassLoader(ModuleManager manager, String id) {
+		return ((ModuleImpl) manager.module(id)).classloader;
 	}
 
 	private static class TestContext implements Context {

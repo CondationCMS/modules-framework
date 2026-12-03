@@ -26,12 +26,21 @@ import java.net.URLClassLoader;
 import java.util.ArrayList;
 import java.util.List;
 
-class SharedAPIClassLoader extends URLClassLoader {
+final class SharedAPIClassLoader extends URLClassLoader {
+
+	static {
+		registerAsParallelCapable();
+	}
 
 	private final List<String> apiPackages;
+	private final List<String> apiImports;
+	private final SharedAPIRegistry registry;
 
-	SharedAPIClassLoader(final URL[] urls, final ClassLoader parent, final List<String> apiPackages) {
+	SharedAPIClassLoader(final URL[] urls, final ClassLoader parent, final List<String> apiPackages,
+			final List<String> apiImports, final SharedAPIRegistry registry) {
 		super(urls, parent);
+		this.registry = registry;
+		this.apiImports = List.copyOf(apiImports);
 		this.apiPackages = new ArrayList<>();
 		if (apiPackages != null) {
 			apiPackages.stream()
@@ -42,7 +51,7 @@ class SharedAPIClassLoader extends URLClassLoader {
 		}
 	}
 
-	boolean isAllowed(final String name) {
+	private boolean isAllowed(final String name) {
 		for (String packageName : apiPackages) {
 			if (name.startsWith(packageName)) {
 				return true;
@@ -51,28 +60,39 @@ class SharedAPIClassLoader extends URLClassLoader {
 		return false;
 	}
 
-	@Override
-	protected synchronized Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+	Class<?> findExportedClass(final String name) {
+		if (!isAllowed(name)) {
+			return null;
+		}
 		Class<?> loadedClass = findLoadedClass(name);
 		if (loadedClass != null) {
-			if (resolve) {
-				resolveClass(loadedClass);
-			}
-			return loadedClass;
+			return loadedClass.getClassLoader() == this ? loadedClass : null;
 		}
-
-		if (!isAllowed(name)) {
-			return super.loadClass(name, resolve);
-		}
-
 		try {
-			Class<?> clazz = findClass(name);
+			return findClass(name);
+		} catch (ClassNotFoundException ex) {
+			return null;
+		}
+	}
+
+	@Override
+	protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+		// Linking an exported class can enter another loader in the same registry.
+		synchronized (registry) {
+			Class<?> clazz = findLoadedClass(name);
+			if (clazz == null) {
+				clazz = findExportedClass(name);
+			}
+			if (clazz == null) {
+				clazz = registry.findImportedClass(apiImports, name);
+			}
+			if (clazz == null) {
+				return super.loadClass(name, resolve);
+			}
 			if (resolve) {
 				resolveClass(clazz);
 			}
 			return clazz;
-		} catch (ClassNotFoundException ex) {
-			return super.loadClass(name, resolve);
 		}
 	}
 }
