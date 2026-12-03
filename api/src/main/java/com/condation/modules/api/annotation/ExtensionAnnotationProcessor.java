@@ -88,12 +88,10 @@ public class ExtensionAnnotationProcessor extends AbstractProcessor implements P
 								extensions.put(extensionName, new TreeSet<>());
 							}
 							extensions.get(extensionName).add(extensionImplName);
-							if (a.requires().length > 0) {
-								extensionRequirements
-										.computeIfAbsent(extensionName, key -> new HashMap<>())
-										.computeIfAbsent(extensionImplName, key -> new TreeSet<>())
-										.addAll(Arrays.asList(a.requires()));
-							}
+							extensionRequirements
+									.computeIfAbsent(extensionName, key -> new HashMap<>())
+									.computeIfAbsent(extensionImplName, key -> new TreeSet<>())
+									.addAll(Arrays.asList(a.requires()));
 						});
 					}
 				}
@@ -145,20 +143,26 @@ public class ExtensionAnnotationProcessor extends AbstractProcessor implements P
 			try {
 				String extension = e.getKey();
 				Properties properties = new Properties();
+				boolean metadataExists;
 				try {
 					FileObject extensionFileObject = filer.getResource(StandardLocation.CLASS_OUTPUT, "", "META-INF/condation/extensions/" + extension + ".properties");
 					try (var input = extensionFileObject.openInputStream()) {
 						properties.load(input);
 					}
+					metadataExists = true;
 				} catch (FileNotFoundException | NoSuchFileException fnfe) {
-					// file not found
+					metadataExists = false;
 				}
 
 				e.getValue().entrySet().forEach((requirement) -> {
-					properties.setProperty(requirement.getKey(), String.join(",", requirement.getValue()));
+					if (requirement.getValue().isEmpty()) {
+						properties.remove(requirement.getKey());
+					} else {
+						properties.setProperty(requirement.getKey(), String.join(",", requirement.getValue()));
+					}
 				});
 
-				if (!properties.isEmpty()) {
+				if (metadataExists || !properties.isEmpty()) {
 					processingEnv.getMessager().printMessage(Kind.NOTE, "Creating META-INF/condation/extensions/" + extension + ".properties");
 					FileObject f = filer.createResource(StandardLocation.CLASS_OUTPUT, "", "META-INF/condation/extensions/" + extension + ".properties");
 					try (var output = f.openOutputStream()) {
