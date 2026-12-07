@@ -61,27 +61,23 @@ class SharedAPIRegistry implements Closeable {
 			}
 			URL[] urls = resolvedUrls.toArray(new URL[0]);
 			if (urls.length > 0) {
-				apiLoaders.put(module.getId(), new SharedAPIClassLoader(urls, parent, module.getApiPackages()));
+				apiLoaders.put(module.getId(),
+						new SharedAPIClassLoader(urls, parent, module.getApiPackages(), module.getApiImports(), this));
 			} else if (!module.getApiExports().isEmpty()) {
 				LOGGER.warn("Module '{}': no api.export files found on disk — module will not export any shared API classes", module.getId());
 			}
 		}
 	}
 
-	Class<?> loadClass(final String requestingModuleId, final List<String> importedModules, final String className) throws ClassNotFoundException {
+	synchronized Class<?> loadClass(final String requestingModuleId, final List<String> importedModules,
+			final String className) throws ClassNotFoundException {
 		SharedAPIClassLoader ownLoader = apiLoaders.get(requestingModuleId);
-		if (ownLoader != null && ownLoader.isAllowed(className)) {
-			return ownLoader.loadClass(className);
+		Class<?> clazz = ownLoader == null ? null : ownLoader.findExportedClass(className);
+		if (clazz == null) {
+			clazz = findImportedClass(importedModules, className);
 		}
-
-		for (String importedModule : importedModules) {
-			if (!activeModulePredicate.test(importedModule)) {
-				continue;
-			}
-			SharedAPIClassLoader importedLoader = apiLoaders.get(importedModule);
-			if (importedLoader != null && importedLoader.isAllowed(className)) {
-				return importedLoader.loadClass(className);
-			}
+		if (clazz != null) {
+			return clazz;
 		}
 
 		throw new ClassNotFoundException(
@@ -90,7 +86,23 @@ class SharedAPIRegistry implements Closeable {
 		);
 	}
 
-	void removeModule(final String moduleId) throws IOException {
+	synchronized Class<?> findImportedClass(final List<String> importedModules, final String className) {
+		for (String importedModule : importedModules) {
+			if (!activeModulePredicate.test(importedModule)) {
+				continue;
+			}
+			SharedAPIClassLoader importedLoader = apiLoaders.get(importedModule);
+			if (importedLoader != null) {
+				Class<?> clazz = importedLoader.findExportedClass(className);
+				if (clazz != null) {
+					return clazz;
+				}
+			}
+		}
+		return null;
+	}
+
+	synchronized void removeModule(final String moduleId) throws IOException {
 		SharedAPIClassLoader loader = apiLoaders.remove(moduleId);
 		if (loader != null) {
 			loader.close();
@@ -109,7 +121,7 @@ class SharedAPIRegistry implements Closeable {
 	}
 
 	@Override
-	public void close() throws IOException {
+	public synchronized void close() throws IOException {
 		IOException first = null;
 		for (SharedAPIClassLoader loader : apiLoaders.values()) {
 			try {
